@@ -1,0 +1,821 @@
+---
+title: "Plantilla para retos de Analista de Riesgos y Modelos Estadísticos"
+output:
+  html_notebook:
+    toc: true
+    toc_depth: 3
+---
+
+# Objetivo
+
+Esta plantilla en R está pensada para retos de selección de analítica de riesgos y modelos estadísticos:
+
+- Scoring de riesgo.
+- Probabilidad de default o evento.
+- WOE e Information Value.
+- Regresión logística.
+- AUC, Gini, KS, calibración y PSI.
+- Pérdida esperada: PD x LGD x EAD.
+- Segmentación, stress testing y reportes.
+
+# 0. Parámetros
+
+```{r}
+DATA_PATH <- NA      # Ejemplo: "data/train.csv". NA usa datos sintéticos.
+TEST_PATH <- NA      # Ejemplo: "data/test.csv"
+TARGET <- "default"
+ID_COLUMNS <- c("customer_id")
+DATE_COLUMNS <- c("application_date")
+TIME_COLUMN <- "application_date"
+TEST_SIZE <- 0.25
+RANDOM_STATE <- 42
+EXPORT_OUTPUTS <- TRUE
+
+set.seed(RANDOM_STATE)
+```
+
+# 1. Librerías
+
+```{r}
+required_packages <- c(
+  "dplyr", "ggplot2", "tidyr", "readr", "lubridate",
+  "pROC", "yardstick", "broom", "purrr", "stringr"
+)
+
+installed <- rownames(installed.packages())
+missing <- setdiff(required_packages, installed)
+
+if (length(missing) > 0) {
+  message("Paquetes faltantes: ", paste(missing, collapse = ", "))
+  message("Instala con: install.packages(c(", paste(shQuote(missing), collapse = ", "), "))")
+}
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(ggplot2)
+  library(tidyr)
+  library(readr)
+  library(lubridate)
+  library(pROC)
+  library(yardstick)
+  library(broom)
+  library(purrr)
+  library(stringr)
+})
+```
+
+# 2. Dataset sintético
+
+```{r}
+sigmoid <- function(x) 1 / (1 + exp(-x))
+
+generate_credit_risk_dataset <- function(n = 12000, seed = 42) {
+  set.seed(seed)
+
+  customer_id <- 1:n
+  application_date <- as.Date("2021-01-01") + sample(0:900, n, replace = TRUE)
+
+  age <- pmin(pmax(round(rnorm(n, 38, 11)), 18), 75)
+  income <- pmin(pmax(exp(rnorm(n, 10.5, 0.55)), 8000), 250000)
+  loan_amount <- pmin(pmax(exp(rnorm(n, 10.2, 0.65)), 2000), 300000)
+
+  term_months <- sample(
+    c(12, 24, 36, 48, 60, 72),
+    n,
+    replace = TRUE,
+    prob = c(0.08, 0.16, 0.30, 0.23, 0.16, 0.07)
+  )
+
+  interest_rate <- pmin(pmax(rnorm(n, 0.19, 0.06), 0.06), 0.45)
+  debt_to_income <- pmin(pmax((loan_amount / pmax(income, 1)) * runif(n, 0.5, 1.8), 0.01), 2.2)
+  utilization <- pmin(pmax(rbeta(n, 2.0, 3.2) + 0.25 * (debt_to_income > 0.65), 0), 1.4)
+
+  credit_history_months <- pmin(pmax((age - 18) * 12 + rnorm(n, 0, 35), 0), 600)
+  num_open_loans <- pmin(rpois(n, 2.2 + 1.5 * utilization), 15)
+  delinquencies_12m <- pmin(rpois(n, 0.15 + 0.8 * (utilization > 0.85) + 0.4 * (debt_to_income > 0.7)), 8)
+
+  employment_status <- sample(
+    c("empleado", "independiente", "desempleado", "pensionado", "estudiante"),
+    n,
+    replace = TRUE,
+    prob = c(0.58, 0.22, 0.07, 0.08, 0.05)
+  )
+
+  home_ownership <- sample(
+    c("propia", "hipoteca", "arriendo", "familia"),
+    n,
+    replace = TRUE,
+    prob = c(0.25, 0.18, 0.45, 0.12)
+  )
+
+  loan_purpose <- sample(
+    c("consumo", "vehiculo", "educacion", "negocio", "consolidacion", "emergencia"),
+    n,
+    replace = TRUE,
+    prob = c(0.34, 0.18, 0.10, 0.14, 0.18, 0.06)
+  )
+
+  region <- sample(c("centro", "norte", "sur", "oriente", "occidente"), n, replace = TRUE)
+
+  bureau_score <- 720 -
+    85 * utilization -
+    70 * pmin(debt_to_income, 1.5) -
+    22 * delinquencies_12m +
+    0.08 * credit_history_months +
+    rnorm(n, 0, 35)
+
+  bureau_score <- pmin(pmax(bureau_score, 300), 850)
+
+  logit <- -3.1 +
+    1.25 * (debt_to_income > 0.65) +
+    1.05 * (utilization > 0.85) +
+    0.42 * delinquencies_12m -
+    0.006 * (bureau_score - 600) +
+    0.55 * (employment_status == "desempleado") +
+    0.27 * (home_ownership == "arriendo") +
+    0.25 * (loan_purpose == "emergencia") +
+    0.18 * (term_months >= 60) +
+    0.12 * (interest_rate > 0.25)
+
+  pd_true_synthetic <- sigmoid(logit)
+  default <- rbinom(n, 1, pd_true_synthetic)
+
+  lgd <- pmin(
+    pmax(
+      0.25 +
+        0.25 * (home_ownership == "arriendo") +
+        0.20 * (loan_purpose == "emergencia") +
+        rnorm(n, 0, 0.13),
+      0.02
+    ),
+    0.98
+  )
+
+  ead <- loan_amount * pmin(pmax(rnorm(n, 0.92, 0.12), 0.4), 1.15)
+  loss <- default * lgd * ead
+
+  df <- tibble(
+    customer_id,
+    application_date,
+    age = as.integer(age),
+    income = round(income, 2),
+    loan_amount = round(loan_amount, 2),
+    interest_rate = round(interest_rate, 4),
+    term_months,
+    debt_to_income = round(debt_to_income, 4),
+    utilization = round(utilization, 4),
+    num_open_loans = as.integer(num_open_loans),
+    delinquencies_12m = as.integer(delinquencies_12m),
+    credit_history_months = as.integer(round(credit_history_months)),
+    bureau_score = as.integer(round(bureau_score)),
+    employment_status,
+    home_ownership,
+    loan_purpose,
+    region,
+    pd_true_synthetic,
+    default,
+    lgd = round(lgd, 4),
+    ead = round(ead, 2),
+    loss = round(loss, 2)
+  )
+
+  miss_income <- runif(n) < 0.025
+  miss_score <- runif(n) < 0.015
+  miss_emp <- runif(n) < 0.010
+  miss_home <- runif(n) < 0.010
+
+  df$income[miss_income] <- NA
+  df$bureau_score[miss_score] <- NA
+  df$employment_status[miss_emp] <- NA
+  df$home_ownership[miss_home] <- NA
+
+  df
+}
+
+if (!is.na(DATA_PATH) && file.exists(DATA_PATH)) {
+  df <- read_csv(DATA_PATH, show_col_types = FALSE)
+} else {
+  message("Usando dataset sintético.")
+  df <- generate_credit_risk_dataset()
+}
+
+df <- df %>%
+  mutate(across(any_of(DATE_COLUMNS), as.Date))
+
+glimpse(df)
+head(df)
+```
+
+# 3. Auditoría inicial
+
+```{r}
+initial_audit <- function(df, target) {
+  audit <- tibble(
+    column = names(df),
+    dtype = map_chr(df, ~ class(.x)[1]),
+    n_missing = map_int(df, ~ sum(is.na(.x))),
+    pct_missing = map_dbl(df, ~ mean(is.na(.x))),
+    n_unique = map_int(df, ~ n_distinct(.x, na.rm = TRUE))
+  ) %>%
+    arrange(desc(pct_missing), desc(n_unique))
+
+  cat("Filas:", nrow(df), "\n")
+  cat("Columnas:", ncol(df), "\n")
+
+  if (target %in% names(df)) {
+    print(df %>% count(.data[[target]]) %>% mutate(pct = n / sum(n)))
+  }
+
+  audit
+}
+
+audit <- initial_audit(df, TARGET)
+audit
+```
+
+# 4. Variables predictoras y fuga de información
+
+```{r}
+LEAKAGE_COLUMNS <- c("pd_true_synthetic", "lgd", "ead", "loss")
+LEAKAGE_COLUMNS <- intersect(LEAKAGE_COLUMNS, names(df))
+
+features <- setdiff(names(df), c(TARGET, ID_COLUMNS, DATE_COLUMNS, LEAKAGE_COLUMNS))
+
+numeric_features <- features[sapply(df[features], is.numeric)]
+categorical_features <- setdiff(features, numeric_features)
+
+numeric_features
+categorical_features
+
+detect_leakage_candidates <- function(df, target) {
+  suspicious_terms <- c(
+    "default", "target", "bad", "mora", "fraud", "loss", "lgd", "ead",
+    "recovery", "chargeoff", "writeoff", "past_due", "days_past_due",
+    "pd_true", "label", "outcome"
+  )
+
+  setdiff(names(df), target)[
+    str_detect(tolower(setdiff(names(df), target)), paste(suspicious_terms, collapse = "|"))
+  ]
+}
+
+detect_leakage_candidates(df, TARGET)
+```
+
+# 5. EDA
+
+```{r}
+df %>%
+  summarise(across(all_of(numeric_features), list(
+    mean = ~ mean(.x, na.rm = TRUE),
+    median = ~ median(.x, na.rm = TRUE),
+    p95 = ~ quantile(.x, 0.95, na.rm = TRUE),
+    missing = ~ mean(is.na(.x))
+  )))
+
+for (col in categorical_features) {
+  print(
+    df %>%
+      mutate(value = coalesce(as.character(.data[[col]]), "MISSING")) %>%
+      count(value, sort = TRUE) %>%
+      mutate(pct = n / sum(n)) %>%
+      head(10)
+  )
+}
+```
+
+```{r}
+plot_target_rate_numeric <- function(df, feature, target, bins = 10) {
+  temp <- df %>%
+    select(all_of(c(feature, target))) %>%
+    filter(!is.na(.data[[feature]]), !is.na(.data[[target]])) %>%
+    mutate(bucket = ntile(.data[[feature]], bins)) %>%
+    group_by(bucket) %>%
+    summarise(
+      n = n(),
+      min_value = min(.data[[feature]]),
+      max_value = max(.data[[feature]]),
+      event_rate = mean(.data[[target]]),
+      .groups = "drop"
+    )
+
+  print(temp)
+
+  ggplot(temp, aes(x = bucket, y = event_rate)) +
+    geom_line() +
+    geom_point() +
+    labs(title = paste("Tasa de evento por bins de", feature), x = "Bin", y = "Tasa de evento")
+}
+
+plot_target_rate_category <- function(df, feature, target) {
+  temp <- df %>%
+    mutate(value = coalesce(as.character(.data[[feature]]), "MISSING")) %>%
+    group_by(value) %>%
+    summarise(n = n(), event_rate = mean(.data[[target]]), .groups = "drop") %>%
+    arrange(desc(event_rate))
+
+  print(temp)
+
+  ggplot(temp, aes(x = reorder(value, event_rate), y = event_rate)) +
+    geom_col() +
+    coord_flip() +
+    labs(title = paste("Tasa de evento por", feature), x = feature, y = "Tasa de evento")
+}
+
+if ("debt_to_income" %in% names(df)) plot_target_rate_numeric(df, "debt_to_income", TARGET)
+if ("bureau_score" %in% names(df)) plot_target_rate_numeric(df, "bureau_score", TARGET)
+if ("employment_status" %in% names(df)) plot_target_rate_category(df, "employment_status", TARGET)
+```
+
+# 6. WOE e Information Value
+
+```{r}
+woe_iv_feature <- function(df, feature, target, bins = 10, eps = 1e-6) {
+  temp <- df %>%
+    select(all_of(c(feature, target))) %>%
+    filter(!is.na(.data[[target]]))
+
+  if (is.numeric(temp[[feature]]) && n_distinct(temp[[feature]], na.rm = TRUE) > bins) {
+    temp <- temp %>%
+      mutate(bucket = ntile(.data[[feature]], bins))
+  } else {
+    temp <- temp %>%
+      mutate(bucket = coalesce(as.character(.data[[feature]]), "MISSING"))
+  }
+
+  grouped <- temp %>%
+    group_by(bucket) %>%
+    summarise(
+      n = n(),
+      events = sum(.data[[target]], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(non_events = n - events)
+
+  total_events <- sum(grouped$events)
+  total_non_events <- sum(grouped$non_events)
+
+  grouped <- grouped %>%
+    mutate(
+      dist_events = (events + eps) / (total_events + eps * n()),
+      dist_non_events = (non_events + eps) / (total_non_events + eps * n()),
+      woe = log(dist_non_events / dist_events),
+      iv_component = (dist_non_events - dist_events) * woe,
+      event_rate = events / n,
+      feature = feature
+    )
+
+  list(table = grouped, iv = sum(grouped$iv_component))
+}
+
+iv_table <- map_dfr(features, function(f) {
+  out <- tryCatch(woe_iv_feature(df, f, TARGET), error = function(e) NULL)
+  if (is.null(out)) {
+    tibble(feature = f, iv = NA_real_)
+  } else {
+    tibble(feature = f, iv = out$iv)
+  }
+}) %>%
+  arrange(desc(iv))
+
+iv_table
+```
+
+# 7. Train/test split temporal
+
+```{r}
+make_time_split <- function(df, time_col, test_size = 0.25) {
+  ordered <- df %>% arrange(.data[[time_col]])
+  cutoff <- floor((1 - test_size) * nrow(ordered))
+
+  train <- ordered[1:cutoff, ]
+  test <- ordered[(cutoff + 1):nrow(ordered), ]
+
+  list(train = train, test = test)
+}
+
+if (TIME_COLUMN %in% names(df)) {
+  split <- make_time_split(df, TIME_COLUMN, TEST_SIZE)
+  train_df <- split$train
+  test_df <- split$test
+} else {
+  idx <- sample(seq_len(nrow(df)), size = floor((1 - TEST_SIZE) * nrow(df)))
+  train_df <- df[idx, ]
+  test_df <- df[-idx, ]
+}
+
+mean(train_df[[TARGET]])
+mean(test_df[[TARGET]])
+```
+
+# 8. Preparación para regresión logística
+
+```{r}
+# Imputación sencilla.
+impute_dataset <- function(data, numeric_features, categorical_features, reference_data = NULL) {
+  ref <- if (is.null(reference_data)) data else reference_data
+  out <- data
+
+  for (col in numeric_features) {
+    med <- median(ref[[col]], na.rm = TRUE)
+    out[[col]][is.na(out[[col]])] <- med
+  }
+
+  for (col in categorical_features) {
+    mode_value <- ref %>%
+      count(.data[[col]], sort = TRUE) %>%
+      filter(!is.na(.data[[col]])) %>%
+      slice(1) %>%
+      pull(.data[[col]])
+
+    if (length(mode_value) == 0) mode_value <- "MISSING"
+    out[[col]][is.na(out[[col]])] <- mode_value
+    out[[col]] <- as.factor(out[[col]])
+  }
+
+  out
+}
+
+train_model_df <- train_df %>%
+  select(all_of(c(features, TARGET))) %>%
+  impute_dataset(numeric_features, categorical_features)
+
+test_model_df <- test_df %>%
+  select(all_of(c(features, TARGET))) %>%
+  impute_dataset(numeric_features, categorical_features, reference_data = train_df)
+
+# Alinear niveles de factores.
+for (col in categorical_features) {
+  test_model_df[[col]] <- factor(test_model_df[[col]], levels = levels(train_model_df[[col]]))
+}
+
+formula_pd <- as.formula(paste(TARGET, "~", paste(features, collapse = " + ")))
+formula_pd
+```
+
+# 9. Modelo PD con regresión logística
+
+```{r}
+logit_model <- glm(
+  formula_pd,
+  data = train_model_df,
+  family = binomial(link = "logit")
+)
+
+summary(logit_model)
+
+pd_train <- predict(logit_model, newdata = train_model_df, type = "response")
+pd_test <- predict(logit_model, newdata = test_model_df, type = "response")
+
+head(pd_test)
+```
+
+# 10. Métricas AUC, Gini, KS y Brier
+
+```{r}
+ks_statistic <- function(y_true, y_score) {
+  data <- tibble(y = y_true, score = y_score) %>%
+    arrange(desc(score)) %>%
+    mutate(
+      cum_events = cumsum(y) / sum(y),
+      cum_non_events = cumsum(1 - y) / sum(1 - y),
+      ks = abs(cum_events - cum_non_events)
+    )
+
+  data %>%
+    filter(ks == max(ks, na.rm = TRUE)) %>%
+    slice(1) %>%
+    transmute(ks, threshold_at_ks = score)
+}
+
+metrics_classification <- function(y_true, y_score, sample_name) {
+  auc <- as.numeric(pROC::auc(y_true, y_score))
+  ks <- ks_statistic(y_true, y_score)
+
+  tibble(
+    sample = sample_name,
+    auc = auc,
+    gini = 2 * auc - 1,
+    brier = mean((y_true - y_score)^2),
+    ks = ks$ks,
+    threshold_at_ks = ks$threshold_at_ks
+  )
+}
+
+metrics <- bind_rows(
+  metrics_classification(train_model_df[[TARGET]], pd_train, "train"),
+  metrics_classification(test_model_df[[TARGET]], pd_test, "test")
+)
+
+metrics
+```
+
+```{r}
+roc_obj <- roc(test_model_df[[TARGET]], pd_test)
+plot(roc_obj, main = "Curva ROC - Test")
+```
+
+# 11. Calibración
+
+```{r}
+calibration_table <- tibble(
+  y = test_model_df[[TARGET]],
+  pd = pd_test
+) %>%
+  mutate(bucket = ntile(pd, 10)) %>%
+  group_by(bucket) %>%
+  summarise(
+    n = n(),
+    avg_pd = mean(pd),
+    observed_rate = mean(y),
+    .groups = "drop"
+  )
+
+calibration_table
+
+ggplot(calibration_table, aes(x = avg_pd, y = observed_rate)) +
+  geom_line() +
+  geom_point() +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  labs(title = "Calibración", x = "PD promedio predicha", y = "Tasa observada")
+```
+
+# 12. Bandas de score
+
+```{r}
+score_to_points <- function(pd_score, offset = 600, pdo = 50, base_odds = 20) {
+  pd_score <- pmin(pmax(pd_score, 1e-6), 1 - 1e-6)
+  odds <- (1 - pd_score) / pd_score
+  factor <- pdo / log(2)
+  offset + factor * log(odds / base_odds)
+}
+
+band_table <- tibble(
+  y = test_model_df[[TARGET]],
+  pd = pd_test,
+  score_points = score_to_points(pd_test)
+) %>%
+  mutate(risk_band = ntile(desc(pd), 10)) %>%
+  group_by(risk_band) %>%
+  summarise(
+    n = n(),
+    events = sum(y),
+    observed_bad_rate = mean(y),
+    avg_pd = mean(pd),
+    min_pd = min(pd),
+    max_pd = max(pd),
+    avg_score = mean(score_points),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_population = n / sum(n),
+    lift = observed_bad_rate / mean(test_model_df[[TARGET]])
+  )
+
+band_table
+```
+
+# 13. Umbrales y matriz de confusión
+
+```{r}
+threshold_analysis <- function(y_true, y_score, cost_fp = 1, cost_fn = 6) {
+  map_dfr(seq(0.01, 0.99, by = 0.01), function(t) {
+    pred <- as.integer(y_score >= t)
+    tp <- sum(y_true == 1 & pred == 1)
+    tn <- sum(y_true == 0 & pred == 0)
+    fp <- sum(y_true == 0 & pred == 1)
+    fn <- sum(y_true == 1 & pred == 0)
+
+    precision <- tp / max(tp + fp, 1)
+    recall <- tp / max(tp + fn, 1)
+    f1 <- 2 * precision * recall / max(precision + recall, 1e-12)
+    approval_rate <- mean(y_score < t)
+    bad_rate_approved <- ifelse(sum(y_score < t) > 0, mean(y_true[y_score < t]), NA_real_)
+
+    tibble(
+      threshold = t,
+      tp, tn, fp, fn,
+      precision, recall, f1,
+      cost = cost_fp * fp + cost_fn * fn,
+      approval_rate,
+      bad_rate_approved
+    )
+  })
+}
+
+thresholds <- threshold_analysis(test_model_df[[TARGET]], pd_test)
+thresholds %>% arrange(cost) %>% head(10)
+
+chosen_threshold <- thresholds %>% arrange(cost) %>% slice(1) %>% pull(threshold)
+chosen_threshold
+
+confusion <- tibble(
+  y = test_model_df[[TARGET]],
+  pred = as.integer(pd_test >= chosen_threshold)
+) %>%
+  count(y, pred)
+
+confusion
+```
+
+# 14. PSI
+
+```{r}
+calculate_psi <- function(expected, actual, buckets = 10, eps = 1e-6) {
+  expected <- expected[!is.na(expected)]
+  actual <- actual[!is.na(actual)]
+
+  breaks <- unique(quantile(expected, probs = seq(0, 1, length.out = buckets + 1), na.rm = TRUE))
+
+  if (length(breaks) <= 2) {
+    cats <- union(unique(expected), unique(actual))
+    expected_pct <- table(factor(expected, levels = cats)) / length(expected)
+    actual_pct <- table(factor(actual, levels = cats)) / length(actual)
+  } else {
+    expected_bins <- cut(expected, breaks = breaks, include.lowest = TRUE)
+    actual_bins <- cut(actual, breaks = breaks, include.lowest = TRUE)
+    expected_pct <- table(expected_bins) / length(expected_bins)
+    actual_pct <- table(factor(actual_bins, levels = levels(expected_bins))) / length(actual_bins)
+  }
+
+  expected_pct <- pmax(as.numeric(expected_pct), eps)
+  actual_pct <- pmax(as.numeric(actual_pct), eps)
+
+  sum((actual_pct - expected_pct) * log(actual_pct / expected_pct))
+}
+
+score_psi <- calculate_psi(pd_train, pd_test)
+score_psi
+
+psi_variables <- map_dfr(numeric_features, function(col) {
+  tibble(
+    feature = col,
+    type = "numeric",
+    psi = calculate_psi(train_df[[col]], test_df[[col]])
+  )
+}) %>%
+  arrange(desc(psi))
+
+psi_variables
+```
+
+# 15. Pérdida esperada
+
+```{r}
+el_test <- test_df %>%
+  mutate(
+    pd_pred = pd_test,
+    lgd_used = if ("lgd" %in% names(.)) lgd else 0.45,
+    ead_used = if ("ead" %in% names(.)) ead else if ("loan_amount" %in% names(.)) loan_amount else 1,
+    expected_loss = pd_pred * lgd_used * ead_used
+  )
+
+portfolio_el <- sum(el_test$expected_loss, na.rm = TRUE)
+portfolio_ead <- sum(el_test$ead_used, na.rm = TRUE)
+el_rate <- portfolio_el / portfolio_ead
+
+portfolio_el
+portfolio_ead
+el_rate
+
+el_test %>%
+  group_by(loan_purpose) %>%
+  summarise(
+    n = n(),
+    ead = sum(ead_used, na.rm = TRUE),
+    expected_loss = sum(expected_loss, na.rm = TRUE),
+    avg_pd = mean(pd_pred, na.rm = TRUE),
+    avg_lgd = mean(lgd_used, na.rm = TRUE),
+    el_rate = expected_loss / ead,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(expected_loss))
+```
+
+# 16. Stress testing
+
+```{r}
+stress_df <- test_model_df
+
+if ("income" %in% names(stress_df)) stress_df$income <- stress_df$income * 0.90
+if ("debt_to_income" %in% names(stress_df)) stress_df$debt_to_income <- pmin(stress_df$debt_to_income * 1.15, 3.0)
+if ("utilization" %in% names(stress_df)) stress_df$utilization <- pmin(stress_df$utilization + 0.10, 1.5)
+if ("bureau_score" %in% names(stress_df)) stress_df$bureau_score <- pmax(pmin(stress_df$bureau_score - 25, 850), 300)
+if ("interest_rate" %in% names(stress_df)) stress_df$interest_rate <- pmin(stress_df$interest_rate + 0.02, 0.60)
+
+pd_stress <- predict(logit_model, newdata = stress_df, type = "response")
+
+stress_summary <- tibble(
+  scenario = c("base", "stress"),
+  avg_pd = c(mean(pd_test), mean(pd_stress)),
+  p50_pd = c(quantile(pd_test, 0.50), quantile(pd_stress, 0.50)),
+  p90_pd = c(quantile(pd_test, 0.90), quantile(pd_stress, 0.90))
+) %>%
+  mutate(delta_avg_pd = avg_pd - first(avg_pd))
+
+stress_summary
+```
+
+# 17. Pruebas estadísticas
+
+```{r}
+if ("employment_status" %in% names(df)) {
+  tab <- table(df$employment_status, df[[TARGET]], useNA = "ifany")
+  chisq.test(tab)
+}
+
+if ("bureau_score" %in% names(df)) {
+  wilcox.test(
+    bureau_score ~ default,
+    data = df %>% filter(!is.na(bureau_score))
+  )
+}
+```
+
+# 18. SQL conceptual
+
+Ejemplos de consultas que suelen aparecer en pruebas:
+
+```sql
+-- Tasa de default por producto
+SELECT
+    loan_purpose,
+    COUNT(*) AS n,
+    AVG(default) AS default_rate,
+    AVG(loan_amount) AS avg_loan_amount
+FROM credits
+GROUP BY loan_purpose
+ORDER BY default_rate DESC;
+
+-- Indicador mensual con media móvil de 3 meses
+WITH monthly AS (
+    SELECT
+        DATE_TRUNC('month', application_date) AS month,
+        COUNT(*) AS n,
+        AVG(default) AS default_rate
+    FROM credits
+    GROUP BY DATE_TRUNC('month', application_date)
+)
+SELECT
+    month,
+    n,
+    default_rate,
+    AVG(default_rate) OVER (
+        ORDER BY month
+        ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+    ) AS default_rate_ma3
+FROM monthly
+ORDER BY month;
+```
+
+# 19. Exportar resultados
+
+```{r}
+if (EXPORT_OUTPUTS) {
+  dir.create("outputs_riesgo_R", showWarnings = FALSE)
+
+  write_csv(metrics, "outputs_riesgo_R/metricas_pd.csv")
+  write_csv(band_table, "outputs_riesgo_R/bandas_score_test.csv")
+  write_csv(psi_variables, "outputs_riesgo_R/psi_variables.csv")
+  write_csv(iv_table, "outputs_riesgo_R/information_value.csv")
+
+  saveRDS(logit_model, "outputs_riesgo_R/modelo_pd_logit.rds")
+
+  resumen <- tibble(
+    auc_test = as.numeric(pROC::auc(test_model_df[[TARGET]], pd_test)),
+    gini_test = 2 * as.numeric(pROC::auc(test_model_df[[TARGET]], pd_test)) - 1,
+    ks_test = ks_statistic(test_model_df[[TARGET]], pd_test)$ks,
+    brier_test = mean((test_model_df[[TARGET]] - pd_test)^2),
+    chosen_threshold = chosen_threshold,
+    score_psi = score_psi,
+    portfolio_expected_loss = portfolio_el,
+    portfolio_el_rate = el_rate
+  )
+
+  write_csv(resumen, "outputs_riesgo_R/resumen_modelo.csv")
+}
+```
+
+# 20. Resumen ejecutivo
+
+```{r}
+cat(sprintf("
+Resumen ejecutivo del modelo de riesgo
+
+1. Se entrenó un modelo de PD con regresión logística.
+2. En test se obtuvo AUC = %.3f y Gini = %.3f.
+3. El KS de test fue %.3f.
+4. El Brier Score fue %.4f.
+5. El PSI del score train vs test fue %.4f.
+6. La pérdida esperada estimada fue %.2f, equivalente a EL/EAD = %.2f%%.
+7. Se recomienda monitorear mensualmente AUC, KS, calibración, PSI y bad rate por banda.
+",
+as.numeric(pROC::auc(test_model_df[[TARGET]], pd_test)),
+2 * as.numeric(pROC::auc(test_model_df[[TARGET]], pd_test)) - 1,
+ks_statistic(test_model_df[[TARGET]], pd_test)$ks,
+mean((test_model_df[[TARGET]] - pd_test)^2),
+score_psi,
+portfolio_el,
+100 * el_rate
+))
+```
